@@ -2,7 +2,6 @@ package satsavi
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,13 +9,16 @@ import (
 
 // CreateSecretRequest matches the API request for /m2m/secrets
 type CreateSecretRequest struct {
-	ID          string        `json:"id,omitempty"`
-	Name        string        `json:"name"`
-	ProjectID   *string       `json:"project_id,omitempty"`
-	EntriesBlob string        `json:"entries_blob"`
-	WrappedKey  string        `json:"wrapped_key"`
-	IV          string        `json:"iv"`
-	Entries     []SecretEntry `json:"entries"`
+	ID               string        `json:"id,omitempty"`
+	Name             string        `json:"name"`
+	ProjectID        *string       `json:"project_id,omitempty"`
+	EntriesBlob      string        `json:"entries_blob"`
+	WrappedKey       string        `json:"wrapped_key"`
+	IV               string        `json:"iv"`
+	Entries          []SecretEntry `json:"entries"`
+	KeyName          string        `json:"key_name,omitempty"`
+	KeyVersion       int           `json:"key_version,omitempty"`
+	EncryptionFormat string        `json:"encryption_format,omitempty"`
 }
 
 // SecretEntry represents a single key inside an encrypted bundle
@@ -55,13 +57,13 @@ func (c *Client) CreateSecret(ctx context.Context, projectID string, name string
 		return nil, err
 	}
 
-	// 3. Wrap DEK locally via Public Key (True Blindness)
-	pubKey, err := c.GetPublicKey(ctx)
+	// 3. Wrap DEK locally via project-scoped Public Key (True Blindness)
+	projectKey, err := c.GetProjectKey(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get public key for local wrapping: %w", err)
+		return nil, fmt.Errorf("failed to get project public key for local wrapping: %w", err)
 	}
 
-	wrappedKey, err := WrapKeyRSA(key, pubKey)
+	wrappedKey, err := WrapKeyRSA(key, projectKey.PublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to wrap key locally: %w", err)
 	}
@@ -76,13 +78,24 @@ func (c *Client) CreateSecret(ctx context.Context, projectID string, name string
 	}
 
 	// 5. Store the encrypted bundle via API
+	format := projectKey.EncryptionFormat
+	if format == "" {
+		format = "project-rsa-oaep"
+	}
+	version := projectKey.KeyVersion
+	if version < 1 {
+		version = 1
+	}
 	reqBody := CreateSecretRequest{
-		Name:        name,
-		ProjectID:   &projectID,
-		EntriesBlob: res.CiphertextB64,
-		WrappedKey:  wrappedKey,
-		IV:          res.IVB64,
-		Entries:     entries,
+		Name:             name,
+		ProjectID:        &projectID,
+		EntriesBlob:      res.CiphertextB64,
+		WrappedKey:       wrappedKey,
+		IV:               res.IVB64,
+		Entries:          entries,
+		KeyName:          projectKey.KeyName,
+		KeyVersion:       version,
+		EncryptionFormat: format,
 	}
 
 	resp, err := c.doRequest(ctx, "POST", "/m2m/secrets", reqBody)
@@ -106,7 +119,11 @@ func (c *Client) CreateSecret(ctx context.Context, projectID string, name string
 // GetSecret retrieves and decrypts a secret bundle by ID or Name (if implemented by server)
 func (c *Client) GetSecret(ctx context.Context, secretID string) (map[string]string, error) {
 	// 1. Fetch encrypted bundle
-	resp, err := c.doRequest(ctx, "GET", "/m2m/secrets/"+secretID, nil)
+	query := ""
+	if c.ProjectID != "" {
+		query = "?project_id=" + c.ProjectID
+	}
+	resp, err := c.doRequest(ctx, "GET", "/m2m/secrets/"+secretID+query, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -121,29 +138,10 @@ func (c *Client) GetSecret(ctx context.Context, secretID string) (map[string]str
 		return nil, err
 	}
 
-	// 2. Unwrap DEK via API (Server uses Vault Private Key)
-	unwrapResp, err := c.doRequest(ctx, "POST", "/m2m/unwrap", map[string]string{
-		"ciphertext": secret.WrappedKey,
-	})
+	// 2. Unwrap DEK directly against the private TLS Vault data plane (backend never sees plaintext DEK)
+	rawKey, err := c.VaultTransitDecrypt(ctx, secret.WrappedKey)
 	if err != nil {
-		return nil, err
-	}
-	defer unwrapResp.Body.Close()
-
-	if unwrapResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to unwrap key: status %d", unwrapResp.StatusCode)
-	}
-
-	var unwrapData struct {
-		Plaintext string `json:"plaintext"`
-	}
-	if err := json.NewDecoder(unwrapResp.Body).Decode(&unwrapData); err != nil {
-		return nil, err
-	}
-
-	rawKey, err := base64.StdEncoding.DecodeString(unwrapData.Plaintext)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to unwrap key: %w", err)
 	}
 
 	// 3. Decrypt data locally
