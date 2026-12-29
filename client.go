@@ -11,10 +11,15 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Client is the main Satsavi M2M SDK client (client-side crypto + private Vault data plane)
+// Client is the main Satsavi M2M SDK client (client-side crypto + private Vault data plane).
+//
+// After Login a Client is safe for concurrent use. Its session fields (VaultToken,
+// VaultAddr, VaultCACert) change when the client renews its session, so do not read or
+// set them while other goroutines are making requests.
 type Client struct {
 	BaseURL     string
 	VaultToken  string
@@ -24,6 +29,11 @@ type Client struct {
 	ProjectID   string
 	httpClient  *http.Client
 	vaultHTTP   *http.Client
+
+	mu      sync.Mutex    // guards the session fields above, vaultHTTP and session
+	session *session      // nil until Login
+	renewal chan struct{} // held while logging in
+	now     func() time.Time
 }
 
 // ProjectKey describes the project-scoped public key used for client-side DEK wrapping.
@@ -49,6 +59,8 @@ func NewClient(baseURL string) *Client {
 	return &Client{
 		BaseURL:    baseURL,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
+		renewal:    make(chan struct{}, 1),
+		now:        time.Now,
 	}
 }
 
@@ -59,40 +71,8 @@ func NewClientWithProject(baseURL, projectID string) *Client {
 	return c
 }
 
-// Login authenticates using M2M AppRole credentials
-func (c *Client) Login(ctx context.Context, roleID, secretID string) error {
-	payload := map[string]string{
-		"role_id":   roleID,
-		"secret_id": secretID,
-	}
-
-	resp, err := c.doRequest(ctx, "POST", "/m2m/auth", payload)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("authentication failed: status %d", resp.StatusCode)
-	}
-
-	var auth AuthResponse
-	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
-		return err
-	}
-
-	c.VaultToken = auth.VaultToken
-	c.VaultAddr = auth.VaultAddr
-	c.VaultCACert = auth.VaultCACert
-	c.KeyName = auth.KeyName
-	if auth.ProjectID != "" {
-		c.ProjectID = auth.ProjectID
-	}
-	c.vaultHTTP = nil // rebuild TLS client with returned CA certificate
-	return nil
-}
-
 // vaultClient returns an HTTP client that verifies the private Vault TLS endpoint.
+// c.mu must be held.
 func (c *Client) vaultClient() (*http.Client, error) {
 	if c.vaultHTTP != nil {
 		return c.vaultHTTP, nil
@@ -118,27 +98,27 @@ func (c *Client) vaultClient() (*http.Client, error) {
 // VaultTransitDecrypt decrypts a wrapped DEK directly against the private Vault
 // data plane using the project-scoped runner token. Plaintext never reaches Satsavi backend.
 func (c *Client) VaultTransitDecrypt(ctx context.Context, ciphertext string) ([]byte, error) {
-	if c.VaultToken == "" || c.KeyName == "" {
-		return nil, fmt.Errorf("SDK not authenticated or key name unavailable")
-	}
-	httpClient, err := c.vaultClient()
+	token, err := c.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(ciphertext, "vault:v") {
-		ciphertext = "vault:v1:" + ciphertext
-	}
-	body, _ := json.Marshal(map[string]string{"ciphertext": ciphertext})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.VaultAddr+"/v1/transit/decrypt/"+c.KeyName, bytes.NewReader(body))
+	resp, err := c.transitDecrypt(ctx, token, ciphertext)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Vault-Token", c.VaultToken)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("Vault data-plane request failed: %w", err)
+	// Vault answers 403 for an expired or revoked token.
+	if resp.StatusCode == http.StatusForbidden {
+		renewed, ok, err := c.renewRefused(ctx, token)
+		if err != nil {
+			discard(resp)
+			return nil, err
+		}
+		if ok {
+			discard(resp)
+			if resp, err = c.transitDecrypt(ctx, renewed, ciphertext); err != nil {
+				return nil, err
+			}
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -153,6 +133,36 @@ func (c *Client) VaultTransitDecrypt(ctx context.Context, ciphertext string) ([]
 		return nil, err
 	}
 	return base64.StdEncoding.DecodeString(out.Data.Plaintext)
+}
+
+func (c *Client) transitDecrypt(ctx context.Context, token, ciphertext string) (*http.Response, error) {
+	c.mu.Lock()
+	addr, keyName := c.VaultAddr, c.KeyName
+	if token == "" || keyName == "" {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("SDK not authenticated or key name unavailable")
+	}
+	httpClient, err := c.vaultClient()
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(ciphertext, "vault:v") {
+		ciphertext = "vault:v1:" + ciphertext
+	}
+	body, _ := json.Marshal(map[string]string{"ciphertext": ciphertext})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		addr+"/v1/transit/decrypt/"+keyName, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Vault-Token", token)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("Vault data-plane request failed: %w", err)
+	}
+	return resp, nil
 }
 
 // GetProjectKey retrieves the authenticated project's public key and metadata.
@@ -204,8 +214,33 @@ type SecretKey struct {
 	Key string `json:"key"`
 }
 
-// doRequest performs an authenticated HTTP request
+// doRequest performs an authenticated HTTP request, renewing the session when needed.
 func (c *Client) doRequest(ctx context.Context, method, path string, body interface{}) (*http.Response, error) {
+	token, err := c.token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.send(ctx, method, path, body, token)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+
+	// The API checks the token before doing anything else, so it is safe to repeat
+	// any request that was answered with 401.
+	renewed, ok, err := c.renewRefused(ctx, token)
+	if err != nil {
+		discard(resp)
+		return nil, err
+	}
+	if !ok {
+		return resp, nil
+	}
+	discard(resp)
+	return c.send(ctx, method, path, body, renewed)
+}
+
+// send performs a single HTTP request with the given token.
+func (c *Client) send(ctx context.Context, method, path string, body interface{}, token string) (*http.Response, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		bodyJSON, err := json.Marshal(body)
@@ -221,8 +256,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if c.VaultToken != "" {
-		req.Header.Set("X-Vault-Token", c.VaultToken)
+	if token != "" {
+		req.Header.Set("X-Vault-Token", token)
 	}
 
 	return c.httpClient.Do(req)

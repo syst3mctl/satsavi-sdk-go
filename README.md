@@ -56,6 +56,25 @@ Initializes a new Satsavi client.
 ### `client.Login(ctx, roleID, secretID) error`
 Authenticates with the Satsavi API using AppRole credentials.
 
+Call it once at startup. The client keeps the credentials in memory and logs in again
+before its token expires, or when a token is refused, so a long-running service stays
+signed in. A `Client` can be shared between goroutines after `Login`.
+
+Machine credentials are reusable until they are revoked or reach their expiry date (90
+days by default), so the same `role-id` and `secret-id` work again after a restart. Once
+that ends, requests and `Login` fail with `ErrCredentialRejected`, and the service needs a
+new credential:
+
+```go
+if errors.Is(err, satsavi.ErrCredentialRejected) {
+    // create a new credential in Satsavi and update the service
+}
+```
+
+`Login` itself does not retry. If the API limits logins, for example when many services
+restart together, the error is a `*satsavi.LoginError` with `StatusCode` 429 and the wait
+in `RetryAfter`.
+
 ### `client.CreateSecret(ctx, projectID, name, data) (*Secret, error)`
 Creates a new zero-knowledge secret bundle (implements True Blindness).
 
