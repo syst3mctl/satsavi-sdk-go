@@ -146,11 +146,6 @@ func TestClient_UpdateSecret(t *testing.T) {
 				ID:   "secret-id",
 				Name: "updated-name",
 			})
-		case "/m2m/unwrap":
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]string{
-				"plaintext": base64.StdEncoding.EncodeToString(key),
-			})
 		default:
 			t.Errorf("Unexpected path: %s", r.URL.Path)
 		}
@@ -158,6 +153,13 @@ func TestClient_UpdateSecret(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient(server.URL)
+	vaultSrv, vaultCA := newMockVault(t, key)
+	defer vaultSrv.Close()
+	client.VaultAddr = vaultSrv.URL
+	client.VaultCACert = vaultCA
+	client.VaultToken = "test-token"
+	client.KeyName = "mock-key"
+
 	// We need to mock Decrypt/Encrypt or provide valid data.
 	// Since Decrypt/Encrypt are using real crypto, we should probably mock the calls or use valid data.
 	// For simplicity in this test, we are focusing on the flow.
@@ -231,16 +233,18 @@ func TestClient_UpdateSecret_Incremental(t *testing.T) {
 				json.NewEncoder(w).Encode(Secret{ID: "secret-id", Name: "test-secret"})
 				return
 			}
-		case "/m2m/unwrap":
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]string{
-				"plaintext": base64.StdEncoding.EncodeToString(key),
-			})
 		}
 	}))
 	defer server.Close()
 
 	client := NewClient(server.URL)
+	vaultSrv, vaultCA := newMockVault(t, key)
+	defer vaultSrv.Close()
+	client.VaultAddr = vaultSrv.URL
+	client.VaultCACert = vaultCA
+	client.VaultToken = "test-token"
+	client.KeyName = "mock-key"
+
 	_, err := client.UpdateSecret(context.Background(), "project-id", "secret-id", "test-secret", map[string]string{"NEW_KEY": "NEW_VAL"})
 	if err != nil {
 		t.Fatalf("Incremental UpdateSecret failed: %v", err)
@@ -411,18 +415,36 @@ func TestClient_DeleteSecretEntries(t *testing.T) {
 				json.NewEncoder(w).Encode(Secret{ID: "secret-id", Name: "test-secret"})
 				return
 			}
-		case "/m2m/unwrap":
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]string{
-				"plaintext": base64.StdEncoding.EncodeToString(key),
-			})
 		}
 	}))
 	defer server.Close()
 
 	client := NewClient(server.URL)
+	vaultSrv, vaultCA := newMockVault(t, key)
+	defer vaultSrv.Close()
+	client.VaultAddr = vaultSrv.URL
+	client.VaultCACert = vaultCA
+	client.VaultToken = "test-token"
+	client.KeyName = "mock-key"
+
 	_, err := client.DeleteSecretEntries(context.Background(), "project-id", "secret-id", "test-secret", []string{"DELETE_ME"})
 	if err != nil {
 		t.Fatalf("DeleteSecretEntries failed: %v", err)
 	}
+}
+
+// newMockVault provides a TLS-protected mock Vault transit data plane for unit tests.
+func newMockVault(t *testing.T, key []byte) (*httptest.Server, string) {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/transit/decrypt/mock-key" || r.Header.Get("X-Vault-Token") != "test-token" {
+			t.Errorf("unexpected Vault data-plane request: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"data": map[string]string{"plaintext": base64.StdEncoding.EncodeToString(key)},
+		})
+	}))
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	return srv, string(ca)
 }
