@@ -150,12 +150,7 @@ func (c *Client) GetSecret(ctx context.Context, secretID string) (map[string]str
 		return nil, err
 	}
 
-	var data map[string]string
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
-		return nil, err
-	}
-
-	return data, nil
+	return decodeBundle([]byte(jsonStr))
 }
 
 // ListSecrets lists all secrets in a project
