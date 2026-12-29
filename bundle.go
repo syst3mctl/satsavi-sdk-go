@@ -3,7 +3,6 @@ package satsavi
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 )
 
@@ -20,8 +19,8 @@ func decodeBundle(plaintext []byte) (map[string]string, error) {
 		if err := json.Unmarshal(plaintext, &data); err != nil {
 			return nil, fmt.Errorf("failed to parse secret bundle: %w", err)
 		}
-		if data == nil { // the JSON value null
-			return nil, errors.New("failed to parse secret bundle: no entries object")
+		if data == nil { // null, which older SDK versions stored for a nil map
+			data = map[string]string{}
 		}
 		return data, nil
 	}

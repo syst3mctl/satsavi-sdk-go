@@ -47,6 +47,9 @@ func (c *Client) CreateSecret(ctx context.Context, projectID string, name string
 	}
 
 	// 2. Encrypt all entries as a JSON blob
+	if data == nil {
+		data = map[string]string{} // store {} rather than null
+	}
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
 		return nil, err

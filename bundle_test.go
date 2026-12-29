@@ -32,7 +32,7 @@ func TestDecodeBundle(t *testing.T) {
 		{"list entry without a key", `[{"value":"1"}]`, nil, true},
 		{"list entry without a value", `[{"key":"A"}]`, nil, true},
 		{"list of strings", `["A"]`, nil, true},
-		{"null", `null`, nil, true},
+		{"null", `null`, map[string]string{}, false},
 		{"not JSON", `A=1`, nil, true},
 	}
 	for _, tt := range tests {
@@ -113,5 +113,50 @@ func TestClient_AdminPanelListBundle(t *testing.T) {
 	}
 	if want := `{"DB_PASSWORD":"s3cret","EMPTY":"","NEW":"v"}`; plaintext != want {
 		t.Errorf("saved bundle = %s, want %s", plaintext, want)
+	}
+}
+
+func TestClient_CreateSecret_NilDataStoresEmptyObject(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubASN1, _ := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubASN1})
+
+	var post CreateSecretRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/m2m/public-key":
+			json.NewEncoder(w).Encode(map[string]string{"public_key": string(pubPEM)})
+		case r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode([]Secret{})
+		case r.Method == http.MethodPost:
+			if err := json.NewDecoder(r.Body).Decode(&post); err != nil {
+				t.Errorf("bad POST body: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(Secret{ID: "secret-id"})
+		}
+	}))
+	defer server.Close()
+
+	if _, err := NewClient(server.URL).CreateSecret(context.Background(), "project-id", "empty", nil); err != nil {
+		t.Fatalf("CreateSecret failed: %v", err)
+	}
+	wrapped, err := base64.StdEncoding.DecodeString(post.WrappedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := rsa.DecryptOAEP(sha256.New(), nil, privateKey, wrapped, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plaintext, err := Decrypt(post.EntriesBlob, post.IV, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plaintext != "{}" {
+		t.Errorf("saved bundle = %s, want {}", plaintext)
 	}
 }
