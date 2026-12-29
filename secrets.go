@@ -47,6 +47,9 @@ func (c *Client) CreateSecret(ctx context.Context, projectID string, name string
 	}
 
 	// 2. Encrypt all entries as a JSON blob
+	if data == nil {
+		data = map[string]string{} // store {} rather than null
+	}
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
 		return nil, err
@@ -150,12 +153,7 @@ func (c *Client) GetSecret(ctx context.Context, secretID string) (map[string]str
 		return nil, err
 	}
 
-	var data map[string]string
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
-		return nil, err
-	}
-
-	return data, nil
+	return decodeBundle([]byte(jsonStr))
 }
 
 // ListSecrets lists all secrets in a project

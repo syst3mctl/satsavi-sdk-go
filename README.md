@@ -81,6 +81,17 @@ Creates a new zero-knowledge secret bundle (implements True Blindness).
 ### `client.GetSecret(ctx, secretID) (map[string]string, error)`
 Retrieves and decrypts a secret bundle locally.
 
+### Bundle format
+Before encryption, a bundle is one JSON object that maps each key to its value:
+
+```json
+{"DB_PASSWORD": "...", "API_KEY": "..."}
+```
+
+The SDK and the admin panel both write this format. Older versions of the admin panel wrote
+a list, `[{"key": "DB_PASSWORD", "value": "..."}]`. `GetSecret` reads both, and
+`UpdateSecret` and `DeleteSecretEntries` save the bundle back as an object.
+
 ## Contributing
 
 See [CONTRIBUTING.md](https://github.com/syst3mctl/satsavi-sdk-go/blob/main/CONTRIBUTING.md) for guidelines on code standards and submitting pull requests.
